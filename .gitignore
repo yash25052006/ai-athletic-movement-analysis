@@ -1,0 +1,40 @@
+# Python virtual environments & bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.pyc
+*$py.class
+.pytest_cache/
+
+# Node & frontend build artifacts
+node_modules/
+frontend/node_modules/
+frontend/dist/
+dist/
+*.tsbuildinfo
+.vite/
+
+# Environment & secrets
+.env
+.env.*
+
+# Generated outputs & large video datasets
+outputs/
+*_tracked.mp4
+sample_videos/*.mp4
+sample_videos/*.avi
+sample_videos/*.mov
+sample_videos/*.mkv
+sample_videos/*.jpg
+
+# Temporary files, caches, and OS metadata
+*.tmp
+*.temp
+*.log
+.cache/
+.DS_Store
+Thumbs.db
+backend/write_test.txt
+
+opencode.json
