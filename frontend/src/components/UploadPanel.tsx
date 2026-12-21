@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import type { ChangeEvent, DragEvent, FormEvent } from "react";
 import type { UploadProgress } from "../api/client";
-import type { SelectionStrategy } from "../types/analysis";
+import type { AnalysisJobSnapshot, SelectionStrategy } from "../types/analysis";
 import { formatBytes } from "../utils/format";
 
 export type RequestPhase = "idle" | "uploading" | "analyzing";
@@ -11,6 +11,7 @@ interface UploadPanelProps {
   maxUploadBytes: number | null;
   phase: RequestPhase;
   uploadProgress: UploadProgress | null;
+  jobProgress: AnalysisJobSnapshot | null;
   elapsedSeconds: number;
   errorMessage: string | null;
   onDismissError: () => void;
@@ -53,6 +54,7 @@ export function UploadPanel({
   maxUploadBytes,
   phase,
   uploadProgress,
+  jobProgress,
   elapsedSeconds,
   errorMessage,
   onDismissError,
@@ -74,6 +76,41 @@ export function UploadPanel({
     supportedExtensions.length > 0 ? supportedExtensions : DEFAULT_EXTENSIONS;
   const isBusy = phase !== "idle";
   const uploadPercent = uploadProgress?.percent ?? 0;
+  const serverPercent =
+    phase === "analyzing" && jobProgress?.progress_percent !== null && jobProgress?.progress_percent !== undefined
+      ? jobProgress.progress_percent
+      : null;
+  const hasRealServerPercent = serverPercent !== null;
+  const barPercent =
+    phase === "uploading"
+      ? uploadPercent
+      : hasRealServerPercent
+        ? serverPercent
+        : 100;
+  const currentStage = jobProgress?.stage ?? "queued";
+  const isPrepActive =
+    phase === "analyzing" &&
+    (currentStage === "queued" ||
+      currentStage === "validating_video" ||
+      currentStage === "loading_model");
+  const isPrepDone =
+    phase === "analyzing" &&
+    (currentStage === "pose_tracking" ||
+      currentStage === "kinematics" ||
+      currentStage === "feedback" ||
+      currentStage === "completed");
+  const isTrackingActive =
+    phase === "analyzing" && currentStage === "pose_tracking";
+  const isTrackingDone =
+    phase === "analyzing" &&
+    (currentStage === "kinematics" ||
+      currentStage === "feedback" ||
+      currentStage === "completed");
+  const isKinematicsActive =
+    phase === "analyzing" &&
+    (currentStage === "kinematics" || currentStage === "feedback");
+  const isKinematicsDone =
+    phase === "analyzing" && currentStage === "completed";
 
   const validateAndSelectFile = (file: File | null) => {
     onDismissError();
@@ -477,29 +514,38 @@ export function UploadPanel({
                   <strong className="progress-title">
                     {phase === "uploading"
                       ? `Uploading video (${uploadPercent}%)`
-                      : "Analyzing movement video on server"}
+                      : hasRealServerPercent
+                        ? `Analyzing video (${serverPercent.toFixed(0)}%)`
+                        : "Preparing video analysis"}
                   </strong>
                   <p className="progress-caption">
                     {phase === "uploading"
                       ? uploadProgress
                         ? `${formatBytes(uploadProgress.loadedBytes)} of ${formatBytes(uploadProgress.totalBytes)} sent`
                         : "Transferring video to analysis endpoint..."
-                      : "Running CPU pose tracking, joint angle calculation, and feedback validation."}
+                      : jobProgress
+                        ? `${jobProgress.stage_label} (${jobProgress.execution_device.toUpperCase()})`
+                        : "Submitting analysis job to server..."}
                   </p>
                 </div>
               </div>
               {phase === "analyzing" && (
                 <span className="elapsed-pill" aria-label="Elapsed time">
-                  Elapsed {formatElapsed(elapsedSeconds)}
+                  Elapsed{" "}
+                  {formatElapsed(
+                    jobProgress
+                      ? Math.floor(jobProgress.elapsed_sec)
+                      : elapsedSeconds
+                  )}
                 </span>
               )}
             </div>
 
             <div className="progress-track">
               <div
-                className={`progress-fill ${phase === "analyzing" ? "progress-indeterminate" : ""}`}
+                className={`progress-fill ${phase === "analyzing" && !hasRealServerPercent ? "progress-indeterminate" : ""}`}
                 style={{
-                  width: phase === "uploading" ? `${uploadPercent}%` : "100%",
+                  width: `${barPercent}%`,
                 }}
               />
             </div>
@@ -522,18 +568,66 @@ export function UploadPanel({
               </li>
               <li
                 className={
-                  phase === "analyzing" ? "stage-active" : "stage-pending"
+                  isPrepDone
+                    ? "stage-done"
+                    : isPrepActive
+                      ? "stage-active"
+                      : "stage-pending"
                 }
               >
                 <span className="stage-indicator" aria-hidden="true" />
                 <div>
-                  <strong>
-                    2. Pose Tracking, Kinematics &amp; Feedback Pipeline
-                  </strong>
+                  <strong>2. Stream Validation &amp; Model Initialization</strong>
                   <span>
-                    {phase === "analyzing"
-                      ? "In progress (server processes all stages in one request)"
-                      : "Waiting for upload"}
+                    {isPrepDone
+                      ? `Ready (${jobProgress?.execution_provider ?? "CPUExecutionProvider"})`
+                      : isPrepActive
+                        ? jobProgress?.stage_label ?? "Preparing pipeline..."
+                        : "Waiting for upload"}
+                  </span>
+                </div>
+              </li>
+              <li
+                className={
+                  isTrackingDone
+                    ? "stage-done"
+                    : isTrackingActive
+                      ? "stage-active"
+                      : "stage-pending"
+                }
+              >
+                <span className="stage-indicator" aria-hidden="true" />
+                <div>
+                  <strong>3. Pose Estimation, Tracking &amp; Video Annotation</strong>
+                  <span>
+                    {isTrackingDone
+                      ? `Completed (${jobProgress?.total_frames ?? jobProgress?.processed_frames ?? 0} frames)`
+                      : isTrackingActive && jobProgress
+                        ? jobProgress.total_frames
+                          ? `Frame ${jobProgress.processed_frames} of ${jobProgress.total_frames} (${serverPercent?.toFixed(0) ?? 0}%)`
+                          : `Processed ${jobProgress.processed_frames} frames`
+                        : "Waiting for stream validation"}
+                  </span>
+                </div>
+              </li>
+              <li
+                className={
+                  isKinematicsDone
+                    ? "stage-done"
+                    : isKinematicsActive
+                      ? "stage-active"
+                      : "stage-pending"
+                }
+              >
+                <span className="stage-indicator" aria-hidden="true" />
+                <div>
+                  <strong>4. Joint Angles &amp; Neutral Feedback</strong>
+                  <span>
+                    {isKinematicsDone
+                      ? "Completed"
+                      : isKinematicsActive
+                        ? jobProgress?.stage_label ?? "Computing angles..."
+                        : "Waiting for pose tracking"}
                   </span>
                 </div>
               </li>
@@ -583,7 +677,9 @@ export function UploadPanel({
             {phase === "uploading"
               ? `Uploading (${uploadPercent}%)...`
               : phase === "analyzing"
-                ? `Analyzing (${formatElapsed(elapsedSeconds)})...`
+                ? hasRealServerPercent
+                  ? `Analyzing (${serverPercent.toFixed(0)}%)...`
+                  : `Analyzing (${formatElapsed(elapsedSeconds)})...`
                 : "Analyze Movement Video"}
           </button>
           {isBusy && (

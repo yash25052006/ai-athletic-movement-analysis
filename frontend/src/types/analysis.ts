@@ -1,11 +1,21 @@
 export type SelectionStrategy = "rightmost" | "leftmost" | "largest";
 
+export interface RuntimeDeviceInfo {
+  device: string;
+  execution_provider: string;
+  available_providers: string[];
+  cuda_available: boolean;
+  fallback_reason: string | null;
+  model_loaded?: boolean;
+}
+
 export interface HealthResponse {
   status: string;
   service: string;
   supported_video_extensions: string[];
   max_upload_bytes: number;
   output_directory: string;
+  runtime?: RuntimeDeviceInfo;
 }
 
 export interface MetricStats {
@@ -93,12 +103,73 @@ export interface FeedbackPayload {
   summary_text: string;
 }
 
+export interface ProcessingTelemetry {
+  total_time_sec: number;
+  video_tracking_sec: number;
+  inference_sec: number;
+  kinematics_sec: number;
+  feedback_sec: number;
+  effective_fps: number;
+  det_calls: number;
+  pose_calls: number;
+  execution_device: string;
+  execution_provider: string;
+  video_codec: string;
+  model_reused: boolean;
+}
+
+export interface PreviousSessionSummary {
+  session_id: string;
+  analyzed_at: string;
+  original_filename: string;
+  total_frames: number;
+  tracked_frames: number;
+  frames_with_any_metric: number;
+  tracking_percentage: number | null;
+  left_knee_mean_deg: number | null;
+  right_knee_mean_deg: number | null;
+  left_hip_mean_deg: number | null;
+  right_hip_mean_deg: number | null;
+  trunk_mean_deg: number | null;
+}
+
 export interface AnalyzeResponse {
   status: string;
+  analyzed_at?: string;
   video: VideoMetadata;
   tracking: TrackingMetrics;
   movement_statistics: MovementStatistics;
   feedback: FeedbackPayload;
+  processing?: ProcessingTelemetry;
+}
+
+export type AnalysisStage =
+  | "queued"
+  | "validating_video"
+  | "loading_model"
+  | "pose_tracking"
+  | "kinematics"
+  | "feedback"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface AnalysisJobSnapshot {
+  job_id: string;
+  status: "queued" | "running" | "completed" | "failed" | "cancelled";
+  stage: AnalysisStage;
+  stage_label: string;
+  processed_frames: number;
+  total_frames: number | null;
+  progress_percent: number | null;
+  elapsed_sec: number;
+  execution_device: string;
+  execution_provider: string;
+  result?: AnalyzeResponse;
+  error?: {
+    status_code: number;
+    detail: string;
+  };
 }
 
 export interface AnalysisRequestOptions {

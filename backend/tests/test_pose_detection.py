@@ -898,6 +898,98 @@ class PoseDetectionTrackingTests(unittest.TestCase):
             self.assertAlmostEqual(summary.tracking_percentage, 100.0)
             self.assertIn("Likely right frame-boundary exit", summary.boundary_exit_note)
 
+    def test_two_stage_tracking_skips_empty_pose_and_uses_roi(self) -> None:
+        det_a = self._make_full_body_detection(
+            x_center=220.0, y_top=120.0, height=260.0, width=70.0, valid_count=15
+        )
+        det_b = self._make_full_body_detection(
+            x_center=235.0, y_top=120.0, height=260.0, width=70.0, valid_count=15
+        )
+
+        class FakeTwoStageEstimator:
+            one_stage = False
+
+            def __init__(self, empty: bool = False) -> None:
+                self.empty = empty
+                self.det_calls = 0
+                self.pose_calls = 0
+
+            def det_model(self, _frame):
+                self.det_calls += 1
+                if self.empty:
+                    return np.empty((0, 4), dtype=float)
+                return np.array([[180.0, 110.0, 270.0, 385.0]], dtype=float)
+
+            def pose_model(self, _frame, bboxes=()):
+                self.pose_calls += 1
+                det = det_a if self.pose_calls % 2 == 1 else det_b
+                return det.keypoints[np.newaxis, ...], det.scores[np.newaxis, ...]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            in_video = tmp_path / "two_stage.mp4"
+            out_video_tracked = tmp_path / "two_stage_tracked.mp4"
+            out_video_empty = tmp_path / "two_stage_empty.mp4"
+            writer = cv2.VideoWriter(
+                str(in_video), cv2.VideoWriter_fourcc(*"mp4v"), 25.0, (640, 480)
+            )
+            self.assertTrue(writer.isOpened())
+            for _ in range(12):
+                writer.write(np.zeros((480, 640, 3), dtype=np.uint8))
+            writer.release()
+
+            # 1. Active tracking uses ROI pose estimation and skips periodic det calls.
+            fake_tracked = FakeTwoStageEstimator(empty=False)
+            seen_progress: list[tuple[int, int | None]] = []
+            with mock.patch.object(
+                pd, "initialize_pose_estimator", return_value=fake_tracked
+            ):
+                summary = pd.track_video(
+                    in_video,
+                    output_path=out_video_tracked,
+                    strategy="rightmost",
+                    progress_callback=lambda cur, tot: seen_progress.append((cur, tot)),
+                )
+
+            self.assertEqual(summary.total_frames, 12)
+            self.assertEqual(summary.tracked_frames, 12)
+            self.assertEqual(len(seen_progress), 12)
+            self.assertLess(fake_tracked.det_calls, 12)
+            self.assertEqual(fake_tracked.pose_calls, 12)
+
+            # 2. Empty video skips pose_model completely and probes with wait stride.
+            fake_empty = FakeTwoStageEstimator(empty=True)
+            with mock.patch.object(
+                pd, "initialize_pose_estimator", return_value=fake_empty
+            ):
+                empty_summary = pd.track_video(
+                    in_video,
+                    output_path=out_video_empty,
+                    strategy="rightmost",
+                )
+
+            self.assertEqual(empty_summary.total_frames, 12)
+            self.assertEqual(empty_summary.waiting_frames, 12)
+            self.assertEqual(fake_empty.pose_calls, 0)
+            self.assertLess(fake_empty.det_calls, 12)
+
+    def test_cuda_fallback_to_cpu_when_unavailable(self) -> None:
+        with mock.patch.object(
+            pd.ort,
+            "get_available_providers",
+            return_value=["CPUExecutionProvider"],
+        ), mock.patch.object(
+            pd,
+            "_init_body_for_device",
+            return_value=lambda _f: (np.zeros((0, 17, 2)), np.zeros((0, 17))),
+        ) as init_mock:
+            pd.initialize_pose_estimator(device="cuda")
+            init_mock.assert_called_once_with("cpu")
+            info = pd.get_runtime_device_info()
+            self.assertEqual(info["device"], "cpu")
+            self.assertEqual(info["execution_provider"], "CPUExecutionProvider")
+            self.assertIn("CUDAExecutionProvider", info["fallback_reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

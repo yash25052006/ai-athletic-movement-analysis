@@ -20,6 +20,10 @@ export default defineConfig({
         target: BACKEND_TARGET,
         changeOrigin: true,
       },
+      "/report": {
+        target: BACKEND_TARGET,
+        changeOrigin: true,
+      },
     },
   },
 });

@@ -1,13 +1,17 @@
 import { useEffect, useState } from "react";
 import { resolveAnnotatedVideoUrl } from "../api/client";
-import type { VideoMetadata } from "../types/analysis";
+import type { ProcessingTelemetry, VideoMetadata } from "../types/analysis";
 import { formatBytes, formatFps } from "../utils/format";
 
 interface AnnotatedVideoPlayerProps {
   video: VideoMetadata;
+  processing?: ProcessingTelemetry;
 }
 
-export function AnnotatedVideoPlayer({ video }: AnnotatedVideoPlayerProps) {
+export function AnnotatedVideoPlayer({
+  video,
+  processing,
+}: AnnotatedVideoPlayerProps) {
   const videoUrl = resolveAnnotatedVideoUrl(video.annotated_video_url);
   const [playbackError, setPlaybackError] = useState(false);
 
@@ -98,6 +102,18 @@ export function AnnotatedVideoPlayer({ video }: AnnotatedVideoPlayerProps) {
           <dt>Min Samples</dt>
           <dd>{video.min_comparison_samples}</dd>
         </div>
+        {processing && (
+          <>
+            <div className="meta-item">
+              <dt>Processing Time</dt>
+              <dd>{processing.total_time_sec.toFixed(2)}s</dd>
+            </div>
+            <div className="meta-item">
+              <dt>Backend Device</dt>
+              <dd>{processing.execution_device.toUpperCase()}</dd>
+            </div>
+          </>
+        )}
       </dl>
     </section>
   );

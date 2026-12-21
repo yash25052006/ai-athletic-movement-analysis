@@ -3,6 +3,7 @@ import {
   API_BASE_URL,
   ApiClientError,
   analyzeVideoWithProgress,
+  downloadPerformanceReportPdf,
   fetchHealth,
 } from "./api/client";
 import type { UploadProgress } from "./api/client";
@@ -14,11 +15,16 @@ import { TrackingCard } from "./components/TrackingCard";
 import { UploadPanel } from "./components/UploadPanel";
 import type { RequestPhase } from "./components/UploadPanel";
 import type {
+  AnalysisJobSnapshot,
   AnalyzeResponse,
   HealthResponse,
   SelectionStrategy,
 } from "./types/analysis";
 import { formatFps, formatPercent } from "./utils/format";
+import {
+  getPreviousSessionsForAnalysis,
+  recordCompletedSession,
+} from "./utils/sessionHistory";
 
 type HealthState =
   | { status: "checking" }
@@ -31,11 +37,16 @@ export function App() {
   const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(
     null
   );
+  const [jobProgress, setJobProgress] = useState<AnalysisJobSnapshot | null>(
+    null
+  );
   const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [analysisResult, setAnalysisResult] = useState<AnalyzeResponse | null>(
     null
   );
+  const [isDownloadingPdf, setIsDownloadingPdf] = useState(false);
+  const [pdfErrorMessage, setPdfErrorMessage] = useState<string | null>(null);
 
   const abortControllerRef = useRef<AbortController | null>(null);
 
@@ -82,7 +93,9 @@ export function App() {
     abortControllerRef.current = controller;
 
     setErrorMessage(null);
+    setPdfErrorMessage(null);
     setUploadProgress(null);
+    setJobProgress(null);
     setPhase("uploading");
 
     try {
@@ -94,16 +107,23 @@ export function App() {
         onUploadComplete: () => {
           setPhase("analyzing");
         },
+        onJobProgress: (snapshot) => {
+          setPhase("analyzing");
+          setJobProgress(snapshot);
+        },
       });
       setAnalysisResult(response);
+      recordCompletedSession(response);
       setPhase("idle");
       setUploadProgress(null);
+      setJobProgress(null);
       if (health.status !== "online") {
         void loadHealth();
       }
     } catch (err) {
       setPhase("idle");
       setUploadProgress(null);
+      setJobProgress(null);
       if (err instanceof ApiClientError) {
         setErrorMessage(err.message);
       } else if (err instanceof Error) {
@@ -123,7 +143,43 @@ export function App() {
     abortControllerRef.current = null;
     setPhase("idle");
     setUploadProgress(null);
+    setJobProgress(null);
   };
+
+  const handleDownloadPdfReport = async () => {
+    if (!analysisResult || isDownloadingPdf) {
+      return;
+    }
+    setIsDownloadingPdf(true);
+    setPdfErrorMessage(null);
+    try {
+      const previousSessions = getPreviousSessionsForAnalysis(analysisResult);
+      const { blob, filename } = await downloadPerformanceReportPdf(
+        analysisResult,
+        previousSessions
+      );
+      const objectUrl = window.URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = objectUrl;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => window.URL.revokeObjectURL(objectUrl), 1000);
+    } catch (err) {
+      if (err instanceof ApiClientError || err instanceof Error) {
+        setPdfErrorMessage(err.message);
+      } else {
+        setPdfErrorMessage("Failed to generate the athlete PDF report.");
+      }
+    } finally {
+      setIsDownloadingPdf(false);
+    }
+  };
+
+  const previousSessionCount = analysisResult
+    ? getPreviousSessionsForAnalysis(analysisResult).length
+    : 0;
 
   const supportedExtensions =
     health.status === "online"
@@ -211,6 +267,7 @@ export function App() {
               maxUploadBytes={maxUploadBytes}
               phase={phase}
               uploadProgress={uploadProgress}
+              jobProgress={jobProgress}
               elapsedSeconds={elapsedSeconds}
               errorMessage={errorMessage}
               onDismissError={() => setErrorMessage(null)}
@@ -219,7 +276,10 @@ export function App() {
             />
 
             {analysisResult ? (
-              <AnnotatedVideoPlayer video={analysisResult.video} />
+              <AnnotatedVideoPlayer
+                video={analysisResult.video}
+                processing={analysisResult.processing}
+              />
             ) : (
               <section className="card empty-state">
                 <div className="empty-state-header">
@@ -240,7 +300,7 @@ export function App() {
                       <strong>Pose Tracking</strong>
                       <p>
                         Acquires and tracks the target athlete across video
-                        frames using RTMLib on CPU.
+                        frames using RTMLib (GPU when available, CPU fallback).
                       </p>
                     </div>
                   </li>
@@ -271,6 +331,74 @@ export function App() {
 
           {analysisResult && (
             <div className="column-results fade-in-up">
+              <section
+                className="card report-cta-card"
+                aria-label="Athlete Performance PDF Report"
+              >
+                <div className="report-cta-content">
+                  <div>
+                    <div className="report-cta-badges">
+                      <span className="badge badge-info">A4 Printable PDF</span>
+                      <span className="badge badge-neutral">
+                        {previousSessionCount > 0
+                          ? `Includes ${previousSessionCount} prior session${previousSessionCount === 1 ? "" : "s"} comparison`
+                          : "Baseline Session Report"}
+                      </span>
+                    </div>
+                    <h2 className="card-title">
+                      Athlete-Friendly Performance Report
+                    </h2>
+                    <p className="card-subtitle">
+                      Generates a clear PDF report from your actual video
+                      measurements with summary insights, joint angle charts,
+                      practical drills, and limitations.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-primary report-download-btn"
+                    onClick={() => void handleDownloadPdfReport()}
+                    disabled={isDownloadingPdf}
+                  >
+                    <svg
+                      viewBox="0 0 20 20"
+                      width="17"
+                      height="17"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.9"
+                      aria-hidden="true"
+                    >
+                      <path
+                        d="M10 3v9m0 0-3.5-3.5M10 12l3.5-3.5M4 15.5h12"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                    {isDownloadingPdf
+                      ? "Generating PDF Report..."
+                      : "Download Athlete Performance Report (PDF)"}
+                  </button>
+                </div>
+
+                {pdfErrorMessage && (
+                  <div className="alert alert-error report-cta-error" role="alert">
+                    <div className="alert-body">
+                      <strong>PDF Report Error</strong>
+                      <p>{pdfErrorMessage}</p>
+                    </div>
+                    <button
+                      type="button"
+                      className="alert-dismiss"
+                      onClick={() => setPdfErrorMessage(null)}
+                      aria-label="Dismiss PDF report error"
+                    >
+                      &times;
+                    </button>
+                  </div>
+                )}
+              </section>
+
               <div
                 className="kpi-strip"
                 aria-label="Analysis Summary Highlights"

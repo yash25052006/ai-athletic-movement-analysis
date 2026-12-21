@@ -1,13 +1,19 @@
-"""Pose estimation, first-frame preview, and CPU frame-by-frame athlete tracking."""
+"""Pose estimation, first-frame preview, and optimized athlete tracking."""
 
 import argparse
+from collections.abc import Callable
 from dataclasses import dataclass
 import math
+import os
 from pathlib import Path
 import sys
+import threading
+import time
+from typing import Any
 
 import cv2
 import numpy as np
+import onnxruntime as ort
 from rtmlib import Body
 
 SUPPORTED_VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv"}
@@ -57,6 +63,15 @@ AMBIGUITY_SCORE_MARGIN = 0.12
 
 TORSO_KEYPOINT_INDICES = (5, 6, 11, 12)
 MIN_VALID_TORSO_KEYPOINTS = 2
+
+# Tracking-guided inference optimization parameters.
+MIN_ROI_TRACKED_FRAMES = 3
+DET_REFRESH_INTERVAL_SINGLE = 5
+DET_REFRESH_INTERVAL_MULTI = 2
+MIN_ROI_VALID_KEYPOINTS = 6
+MAX_ROI_VELOCITY_PX = 120.0
+_EMPTY_KEYPOINTS = np.empty((0, 0, 2), dtype=float)
+_EMPTY_SCORES = np.empty((0, 0), dtype=float)
 
 TARGET_COLOR_BGR = (0, 255, 0)
 OTHER_PERSON_COLOR_BGR = (150, 150, 150)
@@ -143,15 +158,104 @@ class TrackingSummary:
     waiting_frames: int = 0
     fps: float | None = None
     tracked_detections: tuple[tuple[int, PersonDetection | None], ...] = ()
+    processing_time_sec: float = 0.0
+    inference_time_sec: float = 0.0
+    det_calls: int = 0
+    pose_calls: int = 0
+    execution_device: str = "cpu"
+    execution_provider: str = "CPUExecutionProvider"
+    video_codec: str = "mp4v"
+    model_reused: bool = False
 
 
-def initialize_pose_estimator() -> Body:
-    """Initialize and return the RTMLib Body pose estimator on CPU."""
+class AnalysisCancelledError(RuntimeError):
+    """Raised when an active video analysis job is cancelled by the caller."""
+
+
+_ESTIMATOR_LOCK = threading.Lock()
+_CACHED_ESTIMATOR: Body | None = None
+_CACHED_DEVICE_INFO: dict[str, Any] = {
+    "device": "cpu",
+    "execution_provider": "CPUExecutionProvider",
+    "available_providers": list(ort.get_available_providers()),
+    "cuda_available": "CUDAExecutionProvider" in ort.get_available_providers(),
+    "fallback_reason": None,
+}
+
+
+def _warmup_estimator(estimator: Any) -> None:
+    """Run a lightweight warmup inference so ONNX Runtime arenas initialize once."""
+    dummy = np.zeros((128, 128, 3), dtype=np.uint8)
+    if hasattr(estimator, "det_model") and hasattr(estimator, "pose_model"):
+        _ = estimator.det_model(dummy)
+        _ = estimator.pose_model(dummy, bboxes=[[16, 16, 96, 112]])
+    else:
+        _ = estimator(dummy)
+
+
+def _init_body_for_device(device: str) -> Body:
+    """Initialize RTMLib Body for the specified execution device ('cpu' or 'cuda')."""
+    estimator = Body(
+        mode="balanced",
+        backend="onnxruntime",
+        device=device,
+    )
+    _warmup_estimator(estimator)
+    return estimator
+
+
+def initialize_pose_estimator(device: str | None = None) -> Body:
+    """Initialize and return the RTMLib Body pose estimator (GPU with CPU fallback)."""
+    requested = (
+        device
+        if device is not None
+        else os.environ.get("MOVEMENT_POSE_DEVICE", "auto")
+    ).strip().lower()
+    available_providers = list(ort.get_available_providers())
+    cuda_in_ort = "CUDAExecutionProvider" in available_providers
+    fallback_reason: str | None = None
+
+    if requested in ("auto", "cuda") and cuda_in_ort:
+        try:
+            estimator = _init_body_for_device("cuda")
+            _CACHED_DEVICE_INFO.update(
+                {
+                    "device": "cuda",
+                    "execution_provider": "CUDAExecutionProvider",
+                    "available_providers": available_providers,
+                    "cuda_available": True,
+                    "fallback_reason": None,
+                }
+            )
+            return estimator
+        except Exception as exc:
+            fallback_reason = (
+                f"CUDAExecutionProvider initialization failed ({exc}); "
+                "using CPUExecutionProvider."
+            )
+            print(f"Warning: {fallback_reason}")
+    elif requested == "cuda" and not cuda_in_ort:
+        fallback_reason = (
+            "CUDA requested but onnxruntime does not expose CUDAExecutionProvider "
+            f"(available: {available_providers}); using CPUExecutionProvider."
+        )
+        print(f"Warning: {fallback_reason}")
+    elif not cuda_in_ort:
+        fallback_reason = (
+            "ONNX Runtime CUDAExecutionProvider is not installed; "
+            "using CPUExecutionProvider."
+        )
+
     try:
-        estimator = Body(
-            mode="balanced",
-            backend="onnxruntime",
-            device="cpu",
+        estimator = _init_body_for_device("cpu")
+        _CACHED_DEVICE_INFO.update(
+            {
+                "device": "cpu",
+                "execution_provider": "CPUExecutionProvider",
+                "available_providers": available_providers,
+                "cuda_available": cuda_in_ort,
+                "fallback_reason": fallback_reason,
+            }
         )
         return estimator
     except Exception as exc:
@@ -161,6 +265,33 @@ def initialize_pose_estimator() -> Body:
             "Ensure 'rtmlib' and 'onnxruntime' are properly installed "
             "and model weights are accessible."
         ) from exc
+
+
+_ORIGINAL_INITIALIZE_POSE_ESTIMATOR = initialize_pose_estimator
+
+
+def get_pose_estimator() -> tuple[Any, bool, dict[str, Any]]:
+    """Return a cached pose estimator singleton, respecting test mocks.
+
+    Returns (estimator, model_reused, device_info).
+    """
+    if initialize_pose_estimator is not _ORIGINAL_INITIALIZE_POSE_ESTIMATOR:
+        estimator = initialize_pose_estimator()
+        return estimator, False, dict(_CACHED_DEVICE_INFO)
+
+    global _CACHED_ESTIMATOR
+    with _ESTIMATOR_LOCK:
+        if _CACHED_ESTIMATOR is not None:
+            return _CACHED_ESTIMATOR, True, dict(_CACHED_DEVICE_INFO)
+        _CACHED_ESTIMATOR = initialize_pose_estimator()
+        return _CACHED_ESTIMATOR, False, dict(_CACHED_DEVICE_INFO)
+
+
+def get_runtime_device_info() -> dict[str, Any]:
+    """Return current ONNX Runtime provider and active pose device metadata."""
+    info = dict(_CACHED_DEVICE_INFO)
+    info["model_loaded"] = _CACHED_ESTIMATOR is not None
+    return info
 
 
 def find_first_sample_video(sample_dir: Path) -> Path:
@@ -673,9 +804,10 @@ def draw_tracking_frame(
     frame_idx: int,
     confidence_threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
     awaiting_target: bool = False,
+    in_place: bool = False,
 ) -> np.ndarray:
     """Render target athlete in green, others in faint gray, and track status."""
-    annotated = frame.copy()
+    annotated = frame if in_place else frame.copy()
     target_idx = (
         target_detection.person_index if target_detection is not None else None
     )
@@ -936,10 +1068,98 @@ def advance_tracking_state(
     return next_state, matched, last_state.centroid, False
 
 
+def _create_video_writer(
+    out_video_path: Path,
+    fps: float,
+    frame_width: int,
+    frame_height: int,
+) -> tuple[cv2.VideoWriter, str]:
+    """Open a browser-compatible H.264 VideoWriter when available, else mp4v."""
+    candidates: list[tuple[int | None, str, str]] = []
+    if sys.platform == "win32":
+        candidates.append((cv2.CAP_MSMF, "avc1", "avc1 (H.264 / MSMF)"))
+    else:
+        candidates.append((None, "avc1", "avc1 (H.264)"))
+    candidates.append((None, "mp4v", "mp4v (MPEG-4)"))
+
+    for api_pref, fourcc_str, label in candidates:
+        fourcc = cv2.VideoWriter_fourcc(*fourcc_str)
+        if api_pref is not None:
+            writer = cv2.VideoWriter(
+                str(out_video_path),
+                api_pref,
+                fourcc,
+                fps,
+                (frame_width, frame_height),
+            )
+        else:
+            writer = cv2.VideoWriter(
+                str(out_video_path),
+                fourcc,
+                fps,
+                (frame_width, frame_height),
+            )
+        if writer.isOpened():
+            return writer, label
+        writer.release()
+
+    raise RuntimeError(
+        f"Failed to initialize VideoWriter for: {out_video_path}"
+    )
+
+
+def _compute_wait_detect_stride(fps: float) -> int:
+    """Choose a conservative empty-frame detection stride (~0.2s) with backtrack."""
+    if not math.isfinite(fps) or fps <= 0.0:
+        return 4
+    return max(2, min(6, int(round(fps / 5.0))))
+
+
+def _predict_target_roi_bbox(
+    last_state: LastValidTrackState,
+    vx: float,
+    vy: float,
+    frame_width: int,
+    frame_height: int,
+) -> list[float]:
+    """Predict a padded ROI bounding box around the tracked target athlete."""
+    x1, y1, x2, y2 = last_state.bbox
+    bw = max(x2 - x1, 20.0)
+    bh = max(y2 - y1, last_state.reference_height or 0.0, 40.0)
+    cx = (x1 + x2) * 0.5 + vx
+    cy = (y1 + y2) * 0.5 + vy
+
+    pad_x = max(56.0, bw * 0.45) + abs(vx) * 0.5
+    pad_y = max(48.0, bh * 0.25) + abs(vy) * 0.5
+
+    return [
+        max(0.0, cx - bw * 0.5 - pad_x),
+        max(0.0, cy - bh * 0.5 - pad_y),
+        min(float(frame_width), cx + bw * 0.5 + pad_x),
+        min(float(frame_height), cy + bh * 0.5 + pad_y),
+    ]
+
+
+def _detect_and_pose_two_stage(
+    estimator: Any,
+    frame: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, int, float]:
+    """Run person detection followed by pose estimation only when people exist."""
+    t0 = time.perf_counter()
+    bboxes = estimator.det_model(frame)
+    if bboxes is None or len(bboxes) == 0:
+        return _EMPTY_KEYPOINTS, _EMPTY_SCORES, 0, time.perf_counter() - t0
+    kpts, scores = estimator.pose_model(frame, bboxes=bboxes)
+    return kpts, scores, len(bboxes), time.perf_counter() - t0
+
+
 def track_video(
     video_path: str | Path,
     output_path: str | Path | None = None,
     strategy: str = DEFAULT_SELECTION_STRATEGY,
+    *,
+    progress_callback: Callable[[int, int | None], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> TrackingSummary:
     """Track the selected athlete across all frames of a video."""
     if strategy not in TARGET_SELECTION_STRATEGIES:
@@ -959,7 +1179,14 @@ def track_video(
         else project_root / "sample_videos" / f"{resolved_path.stem}_tracked.mp4"
     )
 
-    estimator = initialize_pose_estimator()
+    t_start = time.perf_counter()
+    estimator, model_reused, device_info = get_pose_estimator()
+    two_stage_capable = (
+        hasattr(estimator, "det_model")
+        and hasattr(estimator, "pose_model")
+        and not getattr(estimator, "one_stage", False)
+    )
+
     cap = cv2.VideoCapture(str(resolved_path))
     writer: cv2.VideoWriter | None = None
 
@@ -983,21 +1210,16 @@ def track_video(
         fps = _resolve_video_fps(cap)
         raw_frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
         expected_frames = (
-            int(raw_frame_count) if math.isfinite(raw_frame_count) else 0
+            int(raw_frame_count)
+            if math.isfinite(raw_frame_count) and raw_frame_count > 0
+            else 0
         )
+        expected_frames_opt = expected_frames if expected_frames > 0 else None
 
         out_video_path.parent.mkdir(parents=True, exist_ok=True)
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-        writer = cv2.VideoWriter(
-            str(out_video_path),
-            fourcc,
-            fps,
-            (frame_width, frame_height),
+        writer, video_codec = _create_video_writer(
+            out_video_path, fps, frame_width, frame_height
         )
-        if not writer.isOpened():
-            raise RuntimeError(
-                f"Failed to initialize VideoWriter for: {out_video_path}"
-            )
 
         prev_confirmed_centroid: tuple[float, float] | None = None
         last_valid_state: LastValidTrackState | None = None
@@ -1006,9 +1228,102 @@ def track_video(
         waiting_frames = 0
         tracked_frames = 0
         lost_frames = 0
-        frame_idx = 0
+        inference_time_sec = 0.0
+        det_calls = 0
+        pose_calls = 0
 
+        # Tracking-guided inference state (two-stage mode only).
+        wait_stride = _compute_wait_detect_stride(fps)
+        pending_frames: list[tuple[int, np.ndarray]] = []
+        last_was_tracked = False
+        roi_steps_since_det = 0
+        last_det_people_count = 0
+        vx = 0.0
+        vy = 0.0
+        prev_bbox_center: tuple[float, float] | None = None
+
+        def _check_cancelled() -> None:
+            if cancel_check is not None and cancel_check():
+                raise AnalysisCancelledError("Analysis cancelled by user.")
+
+        def _finalize_frame(
+            f_idx: int,
+            frame_img: np.ndarray,
+            kpts: Any,
+            scores: Any,
+        ) -> PersonDetection | None:
+            nonlocal last_valid_state, prev_confirmed_centroid
+            nonlocal total_frames, waiting_frames, tracked_frames, lost_frames
+            nonlocal vx, vy, prev_bbox_center
+
+            detections = extract_person_detections(kpts, scores)
+            was_waiting = last_valid_state is None
+            (
+                last_valid_state,
+                active_target,
+                prev_confirmed_centroid,
+                awaiting_target,
+            ) = advance_tracking_state(
+                detections=detections,
+                last_state=last_valid_state,
+                prev_confirmed_centroid=prev_confirmed_centroid,
+                frame_idx=f_idx,
+                frame_width=frame_width,
+                frame_height=frame_height,
+                strategy=strategy,
+            )
+
+            if awaiting_target:
+                waiting_frames += 1
+            elif active_target is not None:
+                if was_waiting:
+                    print(
+                        f"Target acquired at frame {f_idx + 1} "
+                        f"(0-based {f_idx}, strategy={strategy}): "
+                        f"person_index={active_target.person_index}, "
+                        f"centroid=({active_target.centroid[0]:.1f}, "
+                        f"{active_target.centroid[1]:.1f}), "
+                        f"height={active_target.height:.1f}px, "
+                        f"kpts={active_target.valid_keypoint_count}, "
+                        f"mean_conf={active_target.mean_confidence:.3f}"
+                    )
+                tracked_frames += 1
+                bx = (active_target.bbox[0] + active_target.bbox[2]) * 0.5
+                by = (active_target.bbox[1] + active_target.bbox[3]) * 0.5
+                if prev_bbox_center is not None:
+                    vx = max(
+                        -MAX_ROI_VELOCITY_PX,
+                        min(MAX_ROI_VELOCITY_PX, bx - prev_bbox_center[0]),
+                    )
+                    vy = max(
+                        -MAX_ROI_VELOCITY_PX,
+                        min(MAX_ROI_VELOCITY_PX, by - prev_bbox_center[1]),
+                    )
+                prev_bbox_center = (bx, by)
+            else:
+                lost_frames += 1
+                vx *= 0.5
+                vy *= 0.5
+
+            tracked_detections.append((f_idx, active_target))
+
+            annotated = draw_tracking_frame(
+                frame_img,
+                detections,
+                active_target,
+                frame_idx=f_idx,
+                awaiting_target=awaiting_target,
+                in_place=True,
+            )
+            writer.write(annotated)
+            total_frames += 1
+            if progress_callback is not None:
+                progress_callback(total_frames, expected_frames_opt)
+            return active_target
+
+        frame_idx = 0
         while True:
+            _check_cancelled()
             if frame_idx == 0:
                 frame = first_frame
             else:
@@ -1022,54 +1337,139 @@ def track_video(
                 if frame.shape[0] != frame_height or frame.shape[1] != frame_width:
                     frame = cv2.resize(frame, (frame_width, frame_height))
 
-            kpts, scores = estimator(frame)
-            detections = extract_person_detections(kpts, scores)
-            was_waiting = last_valid_state is None
-            (
-                last_valid_state,
-                active_target,
-                prev_confirmed_centroid,
-                awaiting_target,
-            ) = advance_tracking_state(
-                detections=detections,
-                last_state=last_valid_state,
-                prev_confirmed_centroid=prev_confirmed_centroid,
-                frame_idx=frame_idx,
-                frame_width=frame_width,
-                frame_height=frame_height,
-                strategy=strategy,
-            )
+            if not two_stage_capable:
+                t_inf0 = time.perf_counter()
+                kpts, scores = estimator(frame)
+                inference_time_sec += time.perf_counter() - t_inf0
+                pose_calls += 1
+                _finalize_frame(frame_idx, frame, kpts, scores)
+                frame_idx += 1
+                continue
 
-            if awaiting_target:
-                waiting_frames += 1
-            elif active_target is not None:
-                if was_waiting:
-                    print(
-                        f"Target acquired at frame {frame_idx + 1} "
-                        f"(0-based {frame_idx}, strategy={strategy}): "
-                        f"person_index={active_target.person_index}, "
-                        f"centroid=({active_target.centroid[0]:.1f}, "
-                        f"{active_target.centroid[1]:.1f}), "
-                        f"height={active_target.height:.1f}px, "
-                        f"kpts={active_target.valid_keypoint_count}, "
-                        f"mean_conf={active_target.mean_confidence:.3f}"
+            if last_was_tracked and last_valid_state is not None:
+                refresh_limit = (
+                    DET_REFRESH_INTERVAL_MULTI
+                    if last_det_people_count > 1
+                    else DET_REFRESH_INTERVAL_SINGLE
+                )
+                if (
+                    tracked_frames >= MIN_ROI_TRACKED_FRAMES
+                    and roi_steps_since_det < refresh_limit
+                ):
+                    roi_bbox = _predict_target_roi_bbox(
+                        last_valid_state, vx, vy, frame_width, frame_height
                     )
-                tracked_frames += 1
+                    t_inf0 = time.perf_counter()
+                    roi_kpts, roi_scores = estimator.pose_model(
+                        frame, bboxes=[roi_bbox]
+                    )
+                    inference_time_sec += time.perf_counter() - t_inf0
+                    pose_calls += 1
+
+                    roi_dets = extract_person_detections(roi_kpts, roi_scores)
+                    roi_match = match_target_athlete(
+                        roi_dets, last_valid_state, frame_idx
+                    )
+                    if (
+                        roi_match is not None
+                        and roi_match.valid_keypoint_count
+                        >= MIN_ROI_VALID_KEYPOINTS
+                    ):
+                        roi_steps_since_det += 1
+                        target = _finalize_frame(
+                            frame_idx, frame, roi_kpts, roi_scores
+                        )
+                        last_was_tracked = target is not None
+                        frame_idx += 1
+                        continue
+
+                kpts, scores, n_ppl, dt = _detect_and_pose_two_stage(
+                    estimator, frame
+                )
+                inference_time_sec += dt
+                det_calls += 1
+                if n_ppl > 0:
+                    pose_calls += 1
+                last_det_people_count = n_ppl
+                roi_steps_since_det = 0
+                target = _finalize_frame(frame_idx, frame, kpts, scores)
+                last_was_tracked = target is not None
+                frame_idx += 1
+                continue
+
+            # Waiting or lost: probe detector every wait_stride frames and
+            # backtrack immediately if a person appears.
+            pending_frames.append((frame_idx, frame))
+            if len(pending_frames) < wait_stride:
+                frame_idx += 1
+                continue
+
+            t_det0 = time.perf_counter()
+            bboxes = estimator.det_model(frame)
+            inference_time_sec += time.perf_counter() - t_det0
+            det_calls += 1
+
+            if bboxes is None or len(bboxes) == 0:
+                for p_idx, p_frame in pending_frames:
+                    _check_cancelled()
+                    _finalize_frame(
+                        p_idx, p_frame, _EMPTY_KEYPOINTS, _EMPTY_SCORES
+                    )
+                pending_frames.clear()
+                last_was_tracked = False
             else:
-                lost_frames += 1
+                for p_idx, p_frame in pending_frames[:-1]:
+                    _check_cancelled()
+                    pk, ps, pn, dt = _detect_and_pose_two_stage(
+                        estimator, p_frame
+                    )
+                    inference_time_sec += dt
+                    det_calls += 1
+                    if pn > 0:
+                        pose_calls += 1
+                    last_det_people_count = pn
+                    t_prev = _finalize_frame(p_idx, p_frame, pk, ps)
+                    last_was_tracked = t_prev is not None
 
-            tracked_detections.append((frame_idx, active_target))
+                t_pose0 = time.perf_counter()
+                kpts, scores = estimator.pose_model(frame, bboxes=bboxes)
+                inference_time_sec += time.perf_counter() - t_pose0
+                pose_calls += 1
+                last_det_people_count = len(bboxes)
+                roi_steps_since_det = 0
+                t_cur = _finalize_frame(frame_idx, frame, kpts, scores)
+                last_was_tracked = t_cur is not None
+                pending_frames.clear()
 
-            annotated = draw_tracking_frame(
-                frame,
-                detections,
-                active_target,
-                frame_idx=frame_idx,
-                awaiting_target=awaiting_target,
-            )
-            writer.write(annotated)
-            total_frames += 1
             frame_idx += 1
+
+        # Flush any trailing frames buffered during waiting/lost probing.
+        if pending_frames:
+            _check_cancelled()
+            last_idx, last_frame = pending_frames[-1]
+            pk, ps, pn, dt = _detect_and_pose_two_stage(estimator, last_frame)
+            inference_time_sec += dt
+            det_calls += 1
+            if pn == 0:
+                for p_idx, p_frame in pending_frames:
+                    _check_cancelled()
+                    _finalize_frame(
+                        p_idx, p_frame, _EMPTY_KEYPOINTS, _EMPTY_SCORES
+                    )
+            else:
+                for p_idx, p_frame in pending_frames[:-1]:
+                    _check_cancelled()
+                    bk, bs, bn, bdt = _detect_and_pose_two_stage(
+                        estimator, p_frame
+                    )
+                    inference_time_sec += bdt
+                    det_calls += 1
+                    if bn > 0:
+                        pose_calls += 1
+                    _finalize_frame(p_idx, p_frame, bk, bs)
+                pose_calls += 1
+                _finalize_frame(last_idx, last_frame, pk, ps)
+            pending_frames.clear()
 
         if expected_frames > 0 and total_frames < expected_frames:
             print(
@@ -1102,6 +1502,7 @@ def track_video(
         tracking_percentage = (
             (tracked_frames / active_frames) * 100.0 if active_frames > 0 else 0.0
         )
+        processing_time_sec = time.perf_counter() - t_start
 
         print(f"Total frames: {total_frames}")
         print(f"Waiting frames (pre-acquisition): {waiting_frames}")
@@ -1111,6 +1512,12 @@ def track_video(
         print(f"Likely boundary-exit lost frames: {likely_exit_frames}")
         print(f"Tracking percentage (post-acquisition): {tracking_percentage:.2f}%")
         print(f"Boundary-exit assessment: {exit_note}")
+        print(
+            f"Processing time: {processing_time_sec:.3f}s "
+            f"(inference={inference_time_sec:.3f}s, det_calls={det_calls}, "
+            f"pose_calls={pose_calls}, device={device_info['execution_provider']}, "
+            f"codec={video_codec})"
+        )
         print(f"Output video path: {out_video_path}")
 
         return TrackingSummary(
@@ -1125,8 +1532,17 @@ def track_video(
             waiting_frames=waiting_frames,
             fps=fps,
             tracked_detections=tuple(tracked_detections),
+            processing_time_sec=processing_time_sec,
+            inference_time_sec=inference_time_sec,
+            det_calls=det_calls,
+            pose_calls=pose_calls,
+            execution_device=str(device_info["device"]),
+            execution_provider=str(device_info["execution_provider"]),
+            video_codec=video_codec,
+            model_reused=model_reused,
         )
     finally:
+        pending_frames.clear()
         cap.release()
         if writer is not None:
             writer.release()

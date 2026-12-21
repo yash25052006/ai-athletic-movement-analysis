@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -412,6 +413,118 @@ class FastAPIIntegrationTests(unittest.TestCase):
             self.app, "GET", "/outputs/nonexistent_123.mp4"
         )
         self.assertEqual(missing_status, 404)
+
+    def test_async_job_start_poll_and_completion(self) -> None:
+        video_bytes = _create_sample_mp4_bytes(num_frames=4)
+        body, content_type = _build_multipart_body(
+            file_field=("file", "sprint_async.mp4", video_bytes, "video/mp4"),
+            form_fields={
+                "strategy": "rightmost",
+                "confidence_threshold": "0.3",
+                "min_samples": "3",
+            },
+        )
+
+        async def _run_async_flow():
+            with mock.patch.object(
+                pd,
+                "initialize_pose_estimator",
+                return_value=_make_fake_estimator(),
+            ):
+                start_status, _, start_raw = await _send_asgi_request(
+                    self.app,
+                    "POST",
+                    "/analyze/start",
+                    headers={"Content-Type": content_type},
+                    body=body,
+                )
+                self.assertEqual(start_status, 202)
+                job_id = json.loads(start_raw.decode("utf-8"))["job_id"]
+
+                deadline = time.monotonic() + 10.0
+                snapshot = None
+                while time.monotonic() < deadline:
+                    poll_status, _, poll_raw = await _send_asgi_request(
+                        self.app, "GET", f"/analyze/jobs/{job_id}"
+                    )
+                    self.assertEqual(poll_status, 200)
+                    snapshot = json.loads(poll_raw.decode("utf-8"))
+                    if snapshot["status"] in ("completed", "failed", "cancelled"):
+                        break
+                    await asyncio.sleep(0.05)
+
+                self.assertIsNotNone(snapshot)
+                self.assertEqual(snapshot["status"], "completed")
+                self.assertEqual(snapshot["stage"], "completed")
+                self.assertEqual(snapshot["processed_frames"], 4)
+                self.assertEqual(snapshot["total_frames"], 4)
+                self.assertEqual(snapshot["progress_percent"], 100.0)
+                result = snapshot["result"]
+                self.assertEqual(result["tracking"]["tracked_frames"], 4)
+                self.assertIn("processing", result)
+                self.assertGreaterEqual(result["processing"]["total_time_sec"], 0.0)
+                saved_path = self.output_dir / result["video"]["annotated_video_filename"]
+                self.assertTrue(saved_path.is_file())
+                self.assertEqual(list(self.temp_dir.iterdir()), [])
+
+        asyncio.run(_run_async_flow())
+
+    def test_async_job_cancel_and_invalid_job_lookup(self) -> None:
+        bad_status, _, _ = _request(self.app, "GET", "/analyze/jobs/bad!id")
+        self.assertEqual(bad_status, 400)
+
+        missing_status, _, _ = _request(
+            self.app, "GET", "/analyze/jobs/missingjob1234"
+        )
+        self.assertEqual(missing_status, 404)
+
+        video_bytes = _create_sample_mp4_bytes(num_frames=6)
+        body, content_type = _build_multipart_body(
+            file_field=("file", "cancel_clip.mp4", video_bytes, "video/mp4"),
+        )
+        base_est = _make_fake_estimator()
+
+        def slow_estimator(frame):
+            time.sleep(0.05)
+            return base_est(frame)
+
+        async def _run_cancel_flow():
+            with mock.patch.object(
+                pd, "initialize_pose_estimator", return_value=slow_estimator
+            ):
+                start_status, _, start_raw = await _send_asgi_request(
+                    self.app,
+                    "POST",
+                    "/analyze/start",
+                    headers={"Content-Type": content_type},
+                    body=body,
+                )
+                self.assertEqual(start_status, 202)
+                job_id = json.loads(start_raw.decode("utf-8"))["job_id"]
+
+                await asyncio.sleep(0.05)
+                del_status, _, _ = await _send_asgi_request(
+                    self.app, "DELETE", f"/analyze/jobs/{job_id}"
+                )
+                self.assertEqual(del_status, 200)
+
+                deadline = time.monotonic() + 10.0
+                snapshot = None
+                while time.monotonic() < deadline:
+                    _, _, poll_raw = await _send_asgi_request(
+                        self.app, "GET", f"/analyze/jobs/{job_id}"
+                    )
+                    snapshot = json.loads(poll_raw.decode("utf-8"))
+                    if snapshot["status"] in ("completed", "failed", "cancelled"):
+                        break
+                    await asyncio.sleep(0.05)
+
+                self.assertIsNotNone(snapshot)
+                self.assertEqual(snapshot["status"], "cancelled")
+                self.assertEqual(list(self.temp_dir.iterdir()), [])
+                self.assertEqual(list(self.output_dir.iterdir()), [])
+
+        asyncio.run(_run_cancel_flow())
 
 
 if __name__ == "__main__":

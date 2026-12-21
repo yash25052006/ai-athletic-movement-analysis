@@ -1432,6 +1432,40 @@ a:focus-visible,
   color: #78350f;
 }
 
+.report-cta-card {
+  background: linear-gradient(135deg, #f0f9ff 0%, #ffffff 55%, #f8fafc 100%);
+  border-color: #bae6fd;
+}
+
+.report-cta-content {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.report-cta-content > div {
+  flex: 1 1 320px;
+}
+
+.report-cta-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.report-download-btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  padding: 11px 18px;
+}
+
+.report-cta-error {
+  margin-top: 12px;
+}
+
 @media (max-width: 1100px) {
   .dashboard-grid {
     grid-template-columns: 1fr;
