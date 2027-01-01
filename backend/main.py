@@ -1,5 +1,6 @@
 """FastAPI application integrating pose tracking, movement analysis, and feedback."""
 
+from fastapi.middleware.cors import CORSMiddleware
 import asyncio
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
@@ -535,6 +536,15 @@ def create_app(
             "CPU-friendly 2D pose tracking, joint angle extraction, and "
             "measurement-grounded neutral feedback API."
         ),
+    )
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "https://ai-athletic-movement-analysis.vercel.app",
+        ],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
     )
     application.state.output_dir = resolved_output_dir
     application.state.max_upload_bytes = resolved_max_bytes
